@@ -1,0 +1,124 @@
+version: '3.9'
+
+services:
+  # ==================== PostgreSQL ====================
+  db:
+    image: postgres:16-alpine
+    container_name: nico-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: nico_humanize_ia
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nico-network
+
+  # ==================== Redis ====================
+  redis:
+    image: redis:7-alpine
+    container_name: nico-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nico-network
+
+  # ==================== Backend FastAPI ====================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nico-backend
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/nico_humanize_ia
+      - REDIS_URL=redis://redis:6379/0
+      - FASTAPI_ENV=development
+      - FASTAPI_DEBUG=true
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - nico-network
+
+  # ==================== Frontend React ====================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: nico-frontend
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    command: npm run dev
+    networks:
+      - nico-network
+
+  # ==================== Nginx Reverse Proxy ====================
+  nginx:
+    image: nginx:alpine
+    container_name: nico-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - backend
+      - frontend
+    networks:
+      - nico-network
+
+  # ==================== RQ Worker (Async Tasks) ====================
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nico-worker
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/nico_humanize_ia
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - redis
+      - db
+    command: rq worker --with-scheduler -c app.worker_config
+    networks:
+      - nico-network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  nico-network:
+    driver: bridge
